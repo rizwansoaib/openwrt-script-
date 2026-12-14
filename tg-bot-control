@@ -1,0 +1,556 @@
+cat << 'EOF' > /usr/sbin/tg-bot-control
+#!/bin/sh
+[ -f /etc/telegram/config.sh ] && . /etc/telegram/config.sh
+OFFSET=0
+BLOCK_FILE="/tmp/tg_blocked_ips"
+BLOCK_MAC_FILE="/tmp/tg_blocked_macs"
+
+rebuild_nft_blocks() {
+    nft add table inet tg_block 2>/dev/null
+    nft add chain inet tg_block forward '{ type filter hook forward priority 0; policy accept; }' 2>/dev/null
+    nft flush chain inet tg_block forward 2>/dev/null
+    [ -f "$BLOCK_FILE" ] && while read -r bip; do
+        [ -n "$bip" ] && nft add rule inet tg_block forward ip saddr "$bip" drop 2>/dev/null
+    done < "$BLOCK_FILE"
+    [ -f "$BLOCK_MAC_FILE" ] && while read -r bmac; do
+        [ -n "$bmac" ] && nft add rule inet tg_block forward ether saddr "$bmac" drop 2>/dev/null
+    done < "$BLOCK_MAC_FILE"
+}
+
+while true; do
+    UPDATES=$(curl -s --max-time 25 "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?offset=${OFFSET}&timeout=20" 2>/dev/null)
+    if echo "$UPDATES" | grep -q '"update_id":'; then
+        LAST_ID=$(echo "$UPDATES" | sed 's/"update_id":/\n"update_id":/g' | awk -F'[:,]' '/"update_id":/ {print $2}' | tail -n 1)
+        OFFSET=$((LAST_ID + 1))
+
+        if echo "$UPDATES" | grep -q "\"id\":${CHAT_ID}"; then
+            RAW_CMD=$(echo "$UPDATES" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p' | tail -n 1)
+            ACTION=$(echo "$RAW_CMD" | awk '{print $1}' | tr 'A-Z' 'a-z')
+            ARG=$(echo "$RAW_CMD" | awk '{print $2}')
+
+            case "$ACTION" in
+                hi|hello|/start|/help|--help)
+                    /usr/bin/tg-send "🤖 <b>OpenWrt 70-Command Menu (Part 1/2)</b>
+
+<b>📊 System &amp; Hardware (1–15)</b>
+1. /status - Uptime, RAM &amp; WAN
+2. /storage - Flash &amp; /tmp usage
+3. /temp - Router CPU temperature
+4. /logs - Last 10 system logs
+5. /connections - Active conntrack count
+6. /cpu - CPU load &amp; core count
+7. /ram - Detailed RAM &amp; swap
+8. /top_proc - Top 5 CPU/RAM processes
+9. /uptime - Exact uptime
+10. /version - OpenWrt &amp; kernel version
+11. /usb - Connected USB/mounts
+12. /services - Running services count
+13. /cron - Active cron jobs
+14. /drop_caches - Free Linux RAM cache
+15. /dmesg - Last 10 kernel logs
+
+<b>🌐 Network &amp; Diagnostics (16–32)</b>
+16. /devices - DHCP devices &amp; IPs
+17. /top - Top 5 data usage devices
+18. /wanip - Public &amp; local WAN IP
+19. /ping - Latency (1.1.1.1 &amp; 8.8.8.8)
+20. /interfaces - All interfaces &amp; IPs
+21. /routes - Routing table
+22. /dns &lt;host&gt; - DNS lookup test
+23. /trace &lt;host&gt; - Quick 8-hop traceroute
+24. /ports - Open listening ports
+25. /arp - Full ARP table
+26. /speed - Quick 10MB download test
+27. /wan_restart - Restart WAN interface
+28. /net_restart - Restart network service
+29. /dhcp_restart - Restart dnsmasq/DHCP
+30. /mac &lt;IP&gt; - Lookup MAC for an IP
+31. /ethtool &lt;if&gt; - Port link speed/duplex
+32. /data_total - Total WAN RX/TX traffic"
+
+                    /usr/bin/tg-send "🤖 <b>OpenWrt 70-Command Menu (Part 2/2)</b>
+
+<b>📶 Wi-Fi &amp; Clients (33–41)</b>
+33. /wifi - Wi-Fi clients &amp; signal (dBm)
+34. /wifi_on - Enable Wi-Fi radios
+35. /wifi_off - Disable Wi-Fi radios
+36. /wifi_restart - Reload Wi-Fi
+37. /wifi_info - SSID, channel &amp; power
+38. /kick &lt;MAC&gt; - Kick Wi-Fi client
+39. /leases - Full DHCP leases
+40. /unknown - Unnamed ARP devices
+41. /scan_lan - Refresh LAN ARP cache
+
+<b>🛡 Security &amp; Firewall (42–52)</b>
+42. /block &lt;IP&gt; - Block internet by IP
+43. /unblock &lt;IP&gt; - Unblock IP
+44. /blocked - List blocked IPs &amp; MACs
+45. /block_mac &lt;MAC&gt; - Block by MAC
+46. /unblock_mac &lt;MAC&gt; - Unblock MAC
+47. /ssh_logs - Last 8 SSH login logs
+48. /fw_restart - Reload firewall
+49. /conntrack_top - Top 5 IPs by conns
+50. /drop_ssh - Restart Dropbear SSH
+51. /fw_zones - Active firewall zones
+52. /backup_cfg - Save config to /tmp
+
+<b>🚫 AdGuard, VPN &amp; Packages (53–63)</b>
+53. /adguard_on - Enable AdGuard
+54. /adguard_off - Pause AdGuard
+55. /adguard_stats - Query/block stats
+56. /agh_top - Top 5 queried domains
+57. /agh_blocked - Last 5 blocked domains
+58. /agh_restart - Restart AdGuard Home
+59. /tailscale - Tailscale peer status
+60. /ts_up - Bring Tailscale up
+61. /ts_down - Bring Tailscale down
+62. /ts_ip - Show Tailscale IP
+63. /opkg_list - Installed package count
+
+<b>💡 RGB LEDs, Watchers &amp; Power (64–70)</b>
+64. /rainbow - RGB Rainbow Sweep
+65. /led_off - Turn off RGB LEDs
+66. /led &lt;num&gt; - Set custom RGB mode
+67. /police - Flash RGB Police Strobe
+68. /watcher_status - Check TG watchers
+69. /watcher_restart - Restart TG watchers
+70. /reboot - Reboot OpenWrt router"
+                    ;;
+
+                # --- SYSTEM & HARDWARE ---
+                /status)
+                    UP=$(uptime | sed 's/^ *//')
+                    RAM=$(free -m | awk '/Mem:/ {printf "%dMB / %dMB", $3, $2}')
+                    WAN_IF=$(ip route show default | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+                    CLIENTS=$(grep -c "0x2" /proc/net/arp 2>/dev/null)
+                    /usr/bin/tg-send "📊 <b>OpenWrt Status</b>
+⏱ <b>Uptime:</b> ${UP}
+💾 <b>RAM:</b> ${RAM}
+🌐 <b>WAN:</b> <code>${WAN_IF}</code>
+👥 <b>Active Devices:</b> ${CLIENTS}"
+                    ;;
+                /storage)
+                    DF=$(df -h / /tmp | awk 'NR>1 {printf "• %s: %s / %s (%s)\n", $6, $3, $2, $5}')
+                    /usr/bin/tg-send "💽 <b>Storage &amp; RAM Disk:</b>
+${DF}"
+                    ;;
+                /temp)
+                    T=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+                    if [ -n "$T" ]; then
+                        C=$(awk -v t="$T" 'BEGIN {printf "%.1f°C", t/1000}')
+                        /usr/bin/tg-send "🌡 <b>Router Temp:</b> ${C}"
+                    else
+                        /usr/bin/tg-send "🌡 Thermal sensor not available."
+                    fi
+                    ;;
+                /logs)
+                    LOGS=$(logread | tail -n 10 | sed 's/</\&lt;/g; s/>/\&gt;/g')
+                    /usr/bin/tg-send "📜 <b>Last 10 System Logs:</b>
+<code>${LOGS}</code>"
+                    ;;
+                /connections)
+                    CONN=$(wc -l < /proc/net/nf_conntrack 2>/dev/null || echo "N/A")
+                    /usr/bin/tg-send "🔗 <b>Active Connections:</b> ${CONN}"
+                    ;;
+                /cpu)
+                    LOAD=$(cat /proc/loadavg | awk '{print $1, $2, $3}')
+                    CORES=$(grep -c ^processor /proc/cpuinfo)
+                    /usr/bin/tg-send "⚙️ <b>CPU Info:</b>
+• Cores: ${CORES}
+• Load (1/5/15m): <code>${LOAD}</code>"
+                    ;;
+                /ram)
+                    MEM=$(free -m | awk 'NR>1 {printf "• %s: %sMB used / %sMB total\n", $1, $3, $2}')
+                    /usr/bin/tg-send "💾 <b>Memory Breakdown:</b>
+${MEM}"
+                    ;;
+                /top_proc)
+                    PROCS=$(top -bn1 | head -n 9 | tail -n 5 | awk '{printf "• %s (CPU:%s MEM:%s)\n", $8, $7, $6}')
+                    /usr/bin/tg-send "📈 <b>Top 5 Processes:</b>
+<code>${PROCS}</code>"
+                    ;;
+                /uptime)
+                    /usr/bin/tg-send "⏱ <b>Uptime:</b> $(uptime)"
+                    ;;
+                /version)
+                    REL=$(grep PRETTY_NAME /etc/os-release | cut -d'"' -f2)
+                    KER=$(uname -r)
+                    /usr/bin/tg-send "ℹ️ <b>Firmware:</b> ${REL}
+<b>Kernel:</b> <code>${KER}</code>"
+                    ;;
+                /usb)
+                    MNT=$(df -h | grep '/mnt' || echo "No USB storage mounted.")
+                    /usr/bin/tg-send "🔌 <b>USB Mounts:</b>
+<code>${MNT}</code>"
+                    ;;
+                /services)
+                    CNT=$(ls /etc/rc.d/S* 2>/dev/null | wc -l)
+                    /usr/bin/tg-send "🛠 <b>Enabled Startup Services:</b> ${CNT}"
+                    ;;
+                /cron)
+                    CR=$(cat /etc/crontabs/root 2>/dev/null || echo "No cron jobs.")
+                    /usr/bin/tg-send "⏰ <b>Active Cron Jobs:</b>
+<code>${CR}</code>"
+                    ;;
+                /drop_caches)
+                    sync && echo 3 > /proc/sys/vm/drop_caches
+                    RAM=$(free -m | awk '/Mem:/ {printf "%dMB / %dMB", $3, $2}')
+                    /usr/bin/tg-send "🧹 <b>RAM Cache Cleared!</b>
+💾 Current RAM: ${RAM}"
+                    ;;
+                /dmesg)
+                    DM=$(dmesg | tail -n 10 | sed 's/</\&lt;/g; s/>/\&gt;/g')
+                    /usr/bin/tg-send "🖥 <b>Last 10 Kernel Logs:</b>
+<code>${DM}</code>"
+                    ;;
+
+                # --- NETWORK & DIAGNOSTICS ---
+                /devices)
+                    LIST=$(awk '{printf "• %s (<code>%s</code>)\n", $4, $3}' /tmp/dhcp.leases 2>/dev/null)
+                    [ -z "$LIST" ] && LIST="No DHCP leases found."
+                    /usr/bin/tg-send "📱 <b>Connected LAN Devices:</b>
+${LIST}"
+                    ;;
+                /top)
+                    TOP=$(nlbw -c csv -g mac 2>/dev/null | tail -n +2 | awk -F'\t' '{print ($4+$6), $1}' | sort -rn | head -n 5 | while read -r bytes mac; do
+                        name=$(awk -v m="$mac" 'tolower($2)==tolower(m){print $4}' /tmp/dhcp.leases | head -n 1)
+                        [ -z "$name" ] && name="$mac"
+                        mb=$(awk -v b="$bytes" 'BEGIN {printf "%.1f MB", b/1048576}')
+                        echo "• ${name}: <b>${mb}</b>"
+                    done)
+                    [ -z "$TOP" ] && TOP="No nlbw data yet."
+                    /usr/bin/tg-send "🔥 <b>Top 5 Data Users:</b>
+${TOP}"
+                    ;;
+                /wanip)
+                    PUB=$(curl -s --max-time 4 https://api.ipify.org 2>/dev/null || echo "Unavailable")
+                    WAN_IF=$(ip route show default | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+                    LOC=$(ip -4 addr show "$WAN_IF" 2>/dev/null | awk '/inet / {print $2}' | head -n 1)
+                    /usr/bin/tg-send "🌍 <b>WAN IP Info:</b>
+• Public: <code>${PUB}</code>
+• Local (${WAN_IF}): <code>${LOC}</code>"
+                    ;;
+                /ping)
+                    P1=$(ping -c 3 -W 2 1.1.1.1 2>/dev/null | tail -n 1)
+                    P2=$(ping -c 3 -W 2 8.8.8.8 2>/dev/null | tail -n 1)
+                    /usr/bin/tg-send "🏓 <b>WAN Latency:</b>
+• 1.1.1.1: <code>${P1:-Timeout}</code>
+• 8.8.8.8: <code>${P2:-Timeout}</code>"
+                    ;;
+                /interfaces)
+                    IFS_OUT=$(ip -4 -o addr show | awk '{printf "• %s: %s\n", $2, $4}')
+                    /usr/bin/tg-send "🔌 <b>Network Interfaces:</b>
+<code>${IFS_OUT}</code>"
+                    ;;
+                /routes)
+                    RT=$(ip route | head -n 10)
+                    /usr/bin/tg-send "🗺 <b>Routing Table:</b>
+<code>${RT}</code>"
+                    ;;
+                /dns)
+                    [ -z "$ARG" ] && ARG="google.com"
+                    RES=$(nslookup "$ARG" 127.0.0.1 2>/dev/null | tail -n 6)
+                    /usr/bin/tg-send "🔍 <b>DNS Lookup (${ARG}):</b>
+<code>${RES}</code>"
+                    ;;
+                /trace)
+                    [ -z "$ARG" ] && ARG="1.1.1.1"
+                    TR=$(traceroute -m 8 -w 1 "$ARG" 2>/dev/null)
+                    /usr/bin/tg-send "🛤 <b>Traceroute (${ARG}):</b>
+<code>${TR}</code>"
+                    ;;
+                /ports)
+                    PT=$(netstat -tuln 2>/dev/null | awk 'NR>2 {printf "• %s %s\n", $1, $4}' | head -n 15)
+                    /usr/bin/tg-send "🚪 <b>Listening Ports:</b>
+<code>${PT}</code>"
+                    ;;
+                /arp)
+                    ARP=$(ip neigh show | head -n 15 | awk '{printf "• %s -> %s (%s)\n", $1, $5, $6}')
+                    /usr/bin/tg-send "📋 <b>ARP Table:</b>
+<code>${ARP}</code>"
+                    ;;
+                /speed)
+                    /usr/bin/tg-send "⏳ Running 10MB download test..."
+                    SPD=$(curl -s -o /dev/null -w "%{speed_download}" --max-time 15 "https://speed.cloudflare.com/__down?bytes=10000000" 2>/dev/null)
+                    MBPS=$(awk -v s="${SPD:-0}" 'BEGIN {printf "%.2f Mbps", (s*8)/1000000}')
+                    /usr/bin/tg-send "🚀 <b>Download Speed:</b> <b>${MBPS}</b>"
+                    ;;
+                /wan_restart)
+                    /usr/bin/tg-send "🔄 Restarting WAN interface..."
+                    ifup wan
+                    ;;
+                /net_restart)
+                    /usr/bin/tg-send "🔄 Restarting network service..."
+                    /etc/init.d/network restart
+                    ;;
+                /dhcp_restart)
+                    /etc/init.d/dnsmasq restart
+                    /usr/bin/tg-send "✅ Dnsmasq / DHCP restarted."
+                    ;;
+                /mac)
+                    if [ -z "$ARG" ]; then
+                        /usr/bin/tg-send "⚠️ Usage: <code>/mac 192.168.1.50</code>"
+                    else
+                        M=$(awk -v ip="$ARG" '$1==ip {print $4}' /proc/net/arp | head -n 1)
+                        H=$(awk -v ip="$ARG" '$3==ip {print $4}' /tmp/dhcp.leases | head -n 1)
+                        /usr/bin/tg-send "🏷 <b>IP:</b> <code>${ARG}</code>
+• MAC: <code>${M:-Not found}</code>
+• Host: ${H:-Unknown}"
+                    fi
+                    ;;
+                /ethtool)
+                    [ -z "$ARG" ] && ARG="eth0"
+                    ETH=$(ethtool "$ARG" 2>/dev/null | grep -E "Speed:|Duplex:|Link detected:")
+                    /usr/bin/tg-send "🔌 <b>Port Status (${ARG}):</b>
+<code>${ETH:-Interface not found}</code>"
+                    ;;
+                /data_total)
+                    WAN_IF=$(ip route show default | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+                    RX=$(cat "/sys/class/net/${WAN_IF}/statistics/rx_bytes" 2>/dev/null || echo 0)
+                    TX=$(cat "/sys/class/net/${WAN_IF}/statistics/tx_bytes" 2>/dev/null || echo 0)
+                    RX_GB=$(awk -v b="$RX" 'BEGIN {printf "%.2f GB", b/1073741824}')
+                    TX_GB=$(awk -v b="$TX" 'BEGIN {printf "%.2f GB", b/1073741824}')
+                    /usr/bin/tg-send "📊 <b>Total WAN Traffic (${WAN_IF}):</b>
+• Download: <b>${RX_GB}</b>
+• Upload: <b>${TX_GB}</b>"
+                    ;;
+
+                # --- WI-FI & CLIENTS ---
+                /wifi)
+                    WIFI=$(for iface in $(iw dev | awk '$1=="Interface"{print $2}'); do
+                        iw dev "$iface" station dump | awk -v i="$iface" '
+                            /^Station/ {mac=$2}
+                            /signal:/ {sig=$2}
+                            /tx bitrate:/ {printf "• [%s] <code>%s</code> | %s dBm\n", i, mac, sig}
+                        '
+                    done)
+                    [ -z "$WIFI" ] && WIFI="No Wi-Fi clients connected."
+                    /usr/bin/tg-send "📶 <b>Wi-Fi Clients &amp; Signal:</b>
+${WIFI}"
+                    ;;
+                /wifi_on)
+                    wifi up
+                    /usr/bin/tg-send "📶 Wi-Fi radios <b>ENABLED</b>."
+                    ;;
+                /wifi_off)
+                    wifi down
+                    /usr/bin/tg-send "📵 Wi-Fi radios <b>DISABLED</b>."
+                    ;;
+                /wifi_restart)
+                    wifi reload
+                    /usr/bin/tg-send "🔄 Wi-Fi reloaded."
+                    ;;
+                /wifi_info)
+                    WINFO=$(iw dev | grep -E "Interface|ssid|channel|txpower" | sed 's/^\t*//')
+                    /usr/bin/tg-send "📡 <b>Wi-Fi Radio Info:</b>
+<code>${WINFO}</code>"
+                    ;;
+                /kick)
+                    if [ -z "$ARG" ]; then
+                        /usr/bin/tg-send "⚠️ Usage: <code>/kick aa:bb:cc:dd:ee:ff</code>"
+                    else
+                        for iface in $(iw dev | awk '$1=="Interface"{print $2}'); do
+                            ubus call "hostapd.${iface}" del_client "{\"addr\":\"${ARG}\",\"reason\":5,\"deauth\":true,\"ban_time\":60000}" 2>/dev/null
+                        done
+                        /usr/bin/tg-send "👢 Kicked Wi-Fi client <code>${ARG}</code> (60s ban)."
+                    fi
+                    ;;
+                /leases)
+                    LS=$(awk '{printf "• %s | %s | %s\n", $4, $3, $2}' /tmp/dhcp.leases 2>/dev/null)
+                    /usr/bin/tg-send "📄 <b>DHCP Leases:</b>
+<code>${LS:-None}</code>"
+                    ;;
+                /unknown)
+                    UNK=$(awk 'NR>1 && $3=="0x2" {print $1, $4}' /proc/net/arp | while read -r ip mac; do
+                        if ! grep -qi "$mac" /tmp/dhcp.leases 2>/dev/null; then
+                            echo "• ${ip} (${mac})"
+                        fi
+                    done)
+                    /usr/bin/tg-send "🕵️ <b>Unnamed/Static ARP Devices:</b>
+<code>${UNK:-None found}</code>"
+                    ;;
+                /scan_lan)
+                    /usr/bin/tg-send "🔍 Refreshing LAN ARP table..."
+                    for i in $(seq 1 20); do ping -c 1 -W 1 "192.168.1.${i}" >/dev/null 2>&1 & done
+                    sleep 2
+                    CNT=$(grep -c "0x2" /proc/net/arp 2>/dev/null)
+                    /usr/bin/tg-send "✅ ARP scan done. Active devices: <b>${CNT}</b>"
+                    ;;
+
+                # --- SECURITY & FIREWALL ---
+                /block)
+                    if [ -z "$ARG" ]; then
+                        /usr/bin/tg-send "⚠️ Usage: <code>/block 192.168.1.50</code>"
+                    else
+                        touch "$BLOCK_FILE"
+                        grep -qx "$ARG" "$BLOCK_FILE" || echo "$ARG" >> "$BLOCK_FILE"
+                        rebuild_nft_blocks
+                        /usr/bin/tg-send "🚫 <b>Blocked IP:</b> <code>${ARG}</code>"
+                    fi
+                    ;;
+                /unblock)
+                    if [ -z "$ARG" ]; then
+                        /usr/bin/tg-send "⚠️ Usage: <code>/unblock 192.168.1.50</code>"
+                    else
+                        [ -f "$BLOCK_FILE" ] && sed -i "/^${ARG}$/d" "$BLOCK_FILE"
+                        rebuild_nft_blocks
+                        /usr/bin/tg-send "✅ <b>Unblocked IP:</b> <code>${ARG}</code>"
+                    fi
+                    ;;
+                /blocked)
+                    B_IP=$(cat "$BLOCK_FILE" 2>/dev/null)
+                    B_MAC=$(cat "$BLOCK_MAC_FILE" 2>/dev/null)
+                    /usr/bin/tg-send "🔒 <b>Blocked IPs:</b>
+<code>${B_IP:-None}</code>
+<b>Blocked MACs:</b>
+<code>${B_MAC:-None}</code>"
+                    ;;
+                /block_mac)
+                    if [ -z "$ARG" ]; then
+                        /usr/bin/tg-send "⚠️ Usage: <code>/block_mac aa:bb:cc:dd:ee:ff</code>"
+                    else
+                        touch "$BLOCK_MAC_FILE"
+                        grep -qix "$ARG" "$BLOCK_MAC_FILE" || echo "$ARG" >> "$BLOCK_MAC_FILE"
+                        rebuild_nft_blocks
+                        /usr/bin/tg-send "🚫 <b>Blocked MAC:</b> <code>${ARG}</code>"
+                    fi
+                    ;;
+                /unblock_mac)
+                    if [ -z "$ARG" ]; then
+                        /usr/bin/tg-send "⚠️ Usage: <code>/unblock_mac aa:bb:cc:dd:ee:ff</code>"
+                    else
+                        [ -f "$BLOCK_MAC_FILE" ] && sed -i "/^${ARG}$/Id" "$BLOCK_MAC_FILE"
+                        rebuild_nft_blocks
+                        /usr/bin/tg-send "✅ <b>Unblocked MAC:</b> <code>${ARG}</code>"
+                    fi
+                    ;;
+                /ssh_logs)
+                    SL=$(logread | grep -i dropbear | tail -n 8 | sed 's/</\&lt;/g; s/>/\&gt;/g')
+                    /usr/bin/tg-send "🔐 <b>Last 8 SSH Logs:</b>
+<code>${SL:-No SSH logs}</code>"
+                    ;;
+                /fw_restart)
+                    /etc/init.d/firewall reload
+                    rebuild_nft_blocks
+                    /usr/bin/tg-send "🛡 Firewall reloaded."
+                    ;;
+                /conntrack_top)
+                    CT=$(awk '{for(i=1;i<=NF;i++) if($i~/^src=/) {print substr($i,5); break}}' /proc/net/nf_conntrack 2>/dev/null | sort | uniq -c | sort -rn | head -n 5 | awk '{printf "• %s: %s conns\n", $2, $1}')
+                    /usr/bin/tg-send "🔥 <b>Top 5 IPs by Connections:</b>
+<code>${CT:-N/A}</code>"
+                    ;;
+                /drop_ssh)
+                    /etc/init.d/dropbear restart
+                    /usr/bin/tg-send "✅ Dropbear SSH restarted."
+                    ;;
+                /fw_zones)
+                    FZ=$(uci show firewall | grep "\.name=" | cut -d"'" -f2 | tr '\n' ', ')
+                    /usr/bin/tg-send "🛡 <b>Firewall Zones:</b> ${FZ}"
+                    ;;
+                /backup_cfg)
+                    sysupgrade -b /tmp/backup.tar.gz 2>/dev/null
+                    SZ=$(ls -lh /tmp/backup.tar.gz 2>/dev/null | awk '{print $5}')
+                    /usr/bin/tg-send "💾 <b>Config Backup Saved:</b> <code>/tmp/backup.tar.gz</code> (${SZ:-Failed})"
+                    ;;
+
+                # --- ADGUARD, VPN & PACKAGES ---
+                /adguard_on)
+                    curl -s -X POST -H "Content-Type: application/json" -d '{"protection_enabled":true}' http://127.0.0.1:8080/control/dns_config >/dev/null
+                    /usr/bin/tg-send "🛡 <b>AdGuard Home:</b> ENABLED"
+                    ;;
+                /adguard_off)
+                    curl -s -X POST -H "Content-Type: application/json" -d '{"protection_enabled":false}' http://127.0.0.1:8080/control/dns_config >/dev/null
+                    /usr/bin/tg-send "⚠️ <b>AdGuard Home:</b> PAUSED"
+                    ;;
+                /adguard_stats)
+                    ST=$(curl -s --max-time 3 http://127.0.0.1:8080/control/stats 2>/dev/null)
+                    TOT=$(echo "$ST" | sed -n 's/.*"num_dns_queries":\([0-9]*\).*/\1/p')
+                    BLK=$(echo "$ST" | sed -n 's/.*"num_blocked_filtering":\([0-9]*\).*/\1/p')
+                    /usr/bin/tg-send "🛡 <b>AdGuard Stats:</b>
+• Total: <b>${TOT:-0}</b>
+• Blocked: <b>${BLK:-0}</b>"
+                    ;;
+                /agh_top)
+                    TOPQ=$(curl -s --max-time 3 "http://127.0.0.1:8080/control/querylog?limit=150" 2>/dev/null | sed 's/{"answer"/\n{"answer"/g' | sed -n 's/.*"question":{"name":"\([^"]*\)".*/\1/p' | sort | uniq -c | sort -rn | head -n 5 | awk '{printf "%d. %s (%s)\n", NR, $2, $1}')
+                    /usr/bin/tg-send "🌐 <b>Top 5 Queried Domains:</b>
+<code>${TOPQ:-None}</code>"
+                    ;;
+                /agh_blocked)
+                    BLQ=$(curl -s --max-time 3 "http://127.0.0.1:8080/control/querylog?limit=10&response_status=filtered" 2>/dev/null | sed 's/{"answer"/\n{"answer"/g' | sed -n 's/.*"question":{"name":"\([^"]*\)".*/\1/p' | head -n 5 | awk '{printf "• %s\n", $1}')
+                    /usr/bin/tg-send "🚫 <b>Last 5 Blocked Domains:</b>
+<code>${BLQ:-None}</code>"
+                    ;;
+                /agh_restart)
+                    /etc/init.d/adguardhome restart 2>/dev/null || killall -HUP AdGuardHome 2>/dev/null
+                    /usr/bin/tg-send "🔄 AdGuard Home restarted."
+                    ;;
+                /tailscale)
+                    TS=$(tailscale status 2>/dev/null | head -n 10)
+                    /usr/bin/tg-send "🔐 <b>Tailscale Status:</b>
+<code>${TS:-Not running}</code>"
+                    ;;
+                /ts_up)
+                    tailscale up >/dev/null 2>&1 &
+                    /usr/bin/tg-send "🔐 Tailscale starting..."
+                    ;;
+                /ts_down)
+                    tailscale down >/dev/null 2>&1
+                    /usr/bin/tg-send "🔓 Tailscale stopped."
+                    ;;
+                /ts_ip)
+                    TSIP=$(tailscale ip -4 2>/dev/null)
+                    /usr/bin/tg-send "🔐 <b>Tailscale IP:</b> <code>${TSIP:-Unavailable}</code>"
+                    ;;
+                /opkg_list)
+                    PKGS=$(opkg list-installed | wc -l)
+                    FREE=$(df -h /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+                    /usr/bin/tg-send "📦 <b>Packages Installed:</b> ${PKGS}
+💽 <b>Free Overlay:</b> ${FREE:-N/A}"
+                    ;;
+
+                # --- RGB LEDS, WATCHERS & POWER ---
+                /rainbow)
+                    [ -x /usr/bin/rgb-led ] && /usr/bin/rgb-led 55 &
+                    /usr/bin/tg-send "🌈 Triggered RGB Rainbow Sweep!"
+                    ;;
+                /led_off)
+                    [ -x /usr/bin/rgb-led ] && /usr/bin/rgb-led 0 &
+                    /usr/bin/tg-send "🌑 RGB LEDs turned off."
+                    ;;
+                /led)
+                    if [ -z "$ARG" ]; then
+                        /usr/bin/tg-send "⚠️ Usage: <code>/led 45</code>"
+                    else
+                        [ -x /usr/bin/rgb-led ] && /usr/bin/rgb-led "$ARG" &
+                        /usr/bin/tg-send "💡 Set RGB LED mode to <b>${ARG}</b>."
+                    fi
+                    ;;
+                /police)
+                    [ -x /usr/bin/rgb-led ] && /usr/bin/rgb-led 45 &
+                    /usr/bin/tg-send "🚨 RGB Police Strobe activated!"
+                    ;;
+                /watcher_status)
+                    W1=$(pgrep -f agh-tg-watcher >/dev/null && echo "🟢 Running" || echo "🔴 Stopped")
+                    W2=$(pgrep -f tg-device-watcher >/dev/null && echo "🟢 Running" || echo "🔴 Stopped")
+                    /usr/bin/tg-send "👀 <b>Watcher Status:</b>
+• agh-tg-watcher: ${W1}
+• tg-device-watcher: ${W2}"
+                    ;;
+                /watcher_restart)
+                    killall agh-tg-watcher tg-device-watcher 2>/dev/null
+                    [ -x /usr/sbin/agh-tg-watcher ] && /usr/sbin/agh-tg-watcher &
+                    [ -x /usr/sbin/tg-device-watcher ] && /usr/sbin/tg-device-watcher &
+                    /usr/bin/tg-send "🔄 Restarted background watchers."
+                    ;;
+                /reboot)
+                    /usr/bin/tg-send "🔄 Rebooting OpenWrt router now..."
+                    sleep 2
+                    reboot
+                    ;;
+            esac
+        fi
+    fi
+    sleep 2
+done
+EOF
+chmod +x /usr/sbin/tg-bot-control
